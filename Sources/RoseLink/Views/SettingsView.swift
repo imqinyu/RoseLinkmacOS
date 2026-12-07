@@ -48,7 +48,7 @@ struct SettingsView: View {
                 } header: {
                     Text("连接与启动")
                 } footer: {
-                    Text("监听到系统蓝牙重新建立连接时，自动打开上次设备的控制通道，无需手动点连接。在 App 内主动点「断开」后不会自动重连。")
+                    Text("系统蓝牙重新建立连接时，自动打开上次设备的控制通道，无需手动点连接；合盖休眠唤醒后也会主动恢复（系统在睡眠期间就连回来的情况同样覆盖）。在 App 内主动点「断开」后不会自动重连。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

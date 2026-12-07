@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CoreBluetooth
 import Foundation
@@ -190,6 +191,20 @@ final class BluetoothEngine: NSObject, ObservableObject {
     /// 系统可能会连发多条连接事件，用 work item 做防抖。
     private var reconnectWorkItem: DispatchWorkItem?
 
+    /// 系统休眠 / 唤醒观察句柄。
+    private var workspaceObservers: [NSObjectProtocol] = []
+    /// 唤醒后分几次尝试恢复，覆盖系统重建链路的时间差。
+    private var wakeRecoveryWorkItems: [DispatchWorkItem] = []
+    /// 休眠期间链路必定失效，此标志用于暂停一切重连动作。
+    private var isSleeping = false
+    /// 巡检兜底：合盖休眠之后连接通知不可靠，用低频轮询补齐。
+    private var watchdog: Timer?
+    /// 上一次自动重连的时间，避免巡检把寻呼打成死循环。
+    private var lastAutoAttempt = Date.distantPast
+
+    private static let watchdogInterval: TimeInterval = 15
+    private static let watchdogCooldown: TimeInterval = 60
+
     private var stream = FrameStream(family: .rsCommonV2)
     private var sequence: UInt8 = 0
     private var pendingScan = false
@@ -199,6 +214,7 @@ final class BluetoothEngine: NSObject, ObservableObject {
     private enum Keys {
         static let lastDeviceID = "lastDeviceID"
         static let lastDeviceName = "lastDeviceName"
+        static let lastTransport = "lastDeviceTransport"
         static let autoConnect = "autoConnectOnLaunch"
         static let autoReconnect = "autoReconnectOnSystemConnect"
     }
@@ -210,6 +226,8 @@ final class BluetoothEngine: NSObject, ObservableObject {
             Keys.autoReconnect: true,
         ])
         central = CBCentralManager(delegate: self, queue: .main)
+        registerWorkspaceObservers()
+        startWatchdog()
     }
 
     var isPoweredOn: Bool { central?.state == .poweredOn }
@@ -299,7 +317,13 @@ final class BluetoothEngine: NSObject, ObservableObject {
     ///
     /// 注意：注册瞬间 IOBluetooth 会**回放当前已连接设备**（实测会连发两条），
     /// 所以下面同时做了状态守卫、防抖和延迟。
-    private func registerConnectNotification() {
+    /// - Parameter force: 系统休眠会让蓝牙守护进程重来一遍，休眠前拿到的
+    ///   通知对象已经失效，此时必须先注销再重新注册。
+    private func registerConnectNotification(force: Bool = false) {
+        if force {
+            connectNotification?.unregister()
+            connectNotification = nil
+        }
         guard connectNotification == nil else { return }
         connectNotification = IOBluetoothDevice.register(
             forConnectNotifications: self,
@@ -348,6 +372,7 @@ final class BluetoothEngine: NSObject, ObservableObject {
         refreshPairedDevices()
         guard let savedID = UserDefaults.standard.string(forKey: Keys.lastDeviceID),
               let target = devices.first(where: { $0.id == savedID }) else { return }
+        lastAutoAttempt = Date()
         appendLog(.outbound, [], note: "检测到系统蓝牙重新连接，自动恢复控制通道")
         connect(target)
     }
@@ -356,6 +381,182 @@ final class BluetoothEngine: NSObject, ObservableObject {
         let defaults = UserDefaults.standard
         defaults.set(device.id, forKey: Keys.lastDeviceID)
         defaults.set(device.name, forKey: Keys.lastDeviceName)
+        defaults.set(device.transport.rawValue, forKey: Keys.lastTransport)
+    }
+
+    // MARK: 休眠与唤醒
+
+    /// 合盖休眠是连接监听的原生死角：休眠会拆掉底座链路、让 `IOBluetooth`
+    /// 的通知注册失效；而系统经常在**睡眠期间**就把耳机连了回来，那次
+    /// 「已连接」事件被整个睡过去，唤醒后永远不会补发。所以这里另开一条
+    /// 不依赖事件的路径——休眠时把会话标记为失效，唤醒后重新注册通知并
+    /// 主动寻呼重开控制通道，再叠一层低频巡检兜底。
+    private func registerWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            center.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleSystemSleep()
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleSystemWake()
+            }
+        )
+    }
+
+    private func handleSystemSleep() {
+        isSleeping = true
+        reconnectWorkItem?.cancel()
+        wakeRecoveryWorkItems.forEach { $0.cancel() }
+        wakeRecoveryWorkItems.removeAll()
+
+        // 休眠时 RFCOMM 会话一定会断，但 `rfcommChannelClosed` 未必回调。
+        // 先自己把阶段降下来，否则唤醒后会卡在假性的「已连接」，
+        // 后续所有重连都会被状态守卫挡掉。
+        if phase.isReady {
+            phase = .idle
+        }
+    }
+
+    private func handleSystemWake() {
+        isSleeping = false
+
+        // 休眠期间蓝牙守护进程重启过，原来注册的通知对象已经作废。
+        registerConnectNotification(force: true)
+
+        // 万一没收到休眠通知，这里同样把可能残留的旧会话降级。
+        if phase.isReady {
+            phase = .idle
+        }
+
+        wakeRecoveryWorkItems.forEach { $0.cancel() }
+        wakeRecoveryWorkItems.removeAll()
+        // 系统重建底座链路要几秒，多点尝试，谁先成功算谁。
+        for delay in [1.5, 4.0, 8.0] {
+            let work = DispatchWorkItem { [weak self] in
+                self?.attemptReconnectAfterWake()
+            }
+            wakeRecoveryWorkItems.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    /// 唤醒后主动重开控制通道。
+    ///
+    /// 这里**不**先判断 `isConnected()`：合盖唤醒时系统常常已经把链路拆了，
+    /// 只在要播音频时才重建，等它的回调等于永远等不到。`openConnection()`
+    /// 会直接寻呼已配对设备，这才是真正意义上的「自动连回来」。
+    private func attemptReconnectAfterWake() {
+        guard !isSleeping, !manuallyDisconnected else { return }
+        guard UserDefaults.standard.bool(forKey: Keys.autoReconnect) else { return }
+        switch phase {
+        case .idle, .failed:
+            break
+        default:
+            return
+        }
+
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: Keys.lastTransport) != LinkTransport.ble.rawValue else {
+            // BLE 设备唤醒后由系统自己重连，这里不插手。
+            return
+        }
+        guard let savedID = defaults.string(forKey: Keys.lastDeviceID) else { return }
+        let savedName = defaults.string(forKey: Keys.lastDeviceName) ?? "耳机"
+
+        lastAutoAttempt = Date()
+        classicQueue.async { [weak self] in
+            let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
+            guard let device = paired.first(where: { $0.addressString == savedID }) else { return }
+            // 刚唤醒时设备名可能还没从缓存里读出来，退回上次保存的名字。
+            let name = device.name ?? savedName
+            DispatchQueue.main.async {
+                guard let self, !self.isSleeping, !self.manuallyDisconnected else { return }
+                switch self.phase {
+                case .idle, .failed:
+                    break
+                default:
+                    return
+                }
+                self.restore(freshDevice: device, id: savedID, name: name, note: "休眠唤醒后自动恢复控制通道")
+            }
+        }
+    }
+
+    // MARK: 巡检兜底
+
+    /// 连接通知不是可靠信源：休眠期间系统把耳机连回来的情况不会再有回调，
+    /// 通知注册本身也可能被蓝牙守护进程丢掉。空闲时定期看一眼上次的设备
+    /// 是否已被系统连上，是就补一次控制通道。
+    private func startWatchdog() {
+        guard watchdog == nil else { return }
+        let timer = Timer(timeInterval: Self.watchdogInterval, repeats: true) { [weak self] _ in
+            self?.watchdogTick()
+        }
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+    }
+
+    private func watchdogTick() {
+        guard didRestore, !isSleeping, !manuallyDisconnected else { return }
+        guard UserDefaults.standard.bool(forKey: Keys.autoReconnect) else { return }
+        switch phase {
+        case .idle, .failed:
+            break
+        default:
+            return
+        }
+        guard Date().timeIntervalSince(lastAutoAttempt) > Self.watchdogCooldown else { return }
+
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: Keys.lastTransport) != LinkTransport.ble.rawValue else { return }
+        guard let savedID = defaults.string(forKey: Keys.lastDeviceID) else { return }
+        let savedName = defaults.string(forKey: Keys.lastDeviceName) ?? "耳机"
+
+        classicQueue.async { [weak self] in
+            let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
+            guard let device = paired.first(where: { $0.addressString == savedID }),
+                  device.isConnected() else { return }
+            let name = device.name ?? savedName
+            DispatchQueue.main.async {
+                guard let self, !self.isSleeping, !self.manuallyDisconnected else { return }
+                switch self.phase {
+                case .idle, .failed:
+                    break
+                default:
+                    return
+                }
+                guard Date().timeIntervalSince(self.lastAutoAttempt) > Self.watchdogCooldown else { return }
+                self.lastAutoAttempt = Date()
+                self.restore(freshDevice: device, id: savedID, name: name, note: "巡检到系统蓝牙已连接，恢复控制通道")
+            }
+        }
+    }
+
+    /// 用刚取到的新 `IOBluetoothDevice` 覆盖可能已失效的缓存，再打开控制通道。
+    private func restore(freshDevice: IOBluetoothDevice, id: String, name: String, note: String) {
+        classicDevices[id] = freshDevice
+        appendLog(.outbound, [], note: note)
+        connect(
+            DiscoveredDevice(
+                id: id,
+                name: name,
+                rssi: nil,
+                family: DeviceRegistry.family(for: name),
+                transport: .rfcomm
+            )
+        )
     }
 
     private func connectClassic(_ device: DiscoveredDevice) {
