@@ -113,6 +113,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    // MARK: 设置
+
+    /// 从菜单栏直接打开设置窗口。
+    ///
+    /// SwiftUI 的 `Settings` 场景没有公开的打开 API，只能走 App 的 responder
+    /// chain（Ventura 起是 `showSettingsWindow:`，更老的系统叫
+    /// `showPreferencesWindow:`）。另外必须先恢复常规激活策略，否则 App 处于
+    /// `.accessory` 时设置窗口建起来也不会前置。
+    func showSettings() {
+        Self.restoreDockIcon()
+        let opened = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            || NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+        guard opened else { return }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     // MARK: 窗口通知
 
     @objc private func windowWillClose(_ note: Notification) {

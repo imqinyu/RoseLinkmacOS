@@ -160,6 +160,8 @@ struct MenuBarPanel: View {
                 Label("主窗口", systemImage: "macwindow")
             }
 
+            settingsButton
+
             Spacer(minLength: 0)
 
             if engine.phase.isReady {
@@ -180,6 +182,27 @@ struct MenuBarPanel: View {
             .help("退出 RoseLink")
         }
         .controlSize(.small)
+    }
+
+    /// 设置入口。Sonoma 起 `showSettingsWindow:` 已被 SwiftUI 弃用，官方做法是
+    /// `SettingsLink`；Ventura 只能退回 responder chain 里的私有 selector。
+    private var settingsButton: some View {
+        Group {
+            if #available(macOS 14.0, *) {
+                SettingsLink {
+                    Label("设置", systemImage: "gearshape")
+                        .labelStyle(.iconOnly)
+                }
+            } else {
+                Button {
+                    AppDelegate.shared?.showSettings()
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                        .labelStyle(.iconOnly)
+                }
+            }
+        }
+        .help("打开设置")
     }
 
     // MARK: 辅助

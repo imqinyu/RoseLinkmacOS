@@ -95,5 +95,7 @@ struct SettingsView: View {
             .tabItem { Label("关于", systemImage: "info.circle") }
         }
         .frame(width: 460, height: 340)
+        // 菜单栏常驻时 App 处于 `.accessory`，设置窗口得先恢复常规策略才能前置。
+        .onAppear { AppDelegate.restoreDockIcon() }
     }
 }
